@@ -7,7 +7,7 @@ const cancel = document.querySelector("#cancel-research");
 const phaseLabels = {
   video: "Video erkennen …",
   lens: "Google Lens durchsuchen …",
-  verification: "Google prüft die Fundstellenlinks. Das kann etwa eine Minute dauern.",
+  verification: "Google prüft die Fundstellenlinks …",
 };
 const contentLabels = {
   reddit: "Reddit-Post", x: "X-Post", instagram: "Instagram-Post",

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createApp } from "../src/app";
 import { searchGoogleLens, type BrowserCommandRunner } from "../src/lens";
 
@@ -26,7 +26,7 @@ test("keeps Facebook and Threads after Google's timed verification instead of lo
       expect(init?.redirect).toBe("manual");
       const url = String(input);
       calls.push(url);
-      if (url.endsWith("=facebook")) return new Response('<meta content="64;url=/goto?url=verified-facebook&amp;step=2" http-equiv="refresh"><div>Anfrage wird verifiziert</div>');
+      if (url.endsWith("=facebook")) return new Response('<meta content="40;url=/goto?url=verified-facebook&amp;step=2" http-equiv="refresh"><div>Anfrage wird verifiziert</div>');
       return new Response(null, { status: 302, headers: { location: url.includes("verified-facebook") ? facebook : threads } });
     }, undefined, async ms => { waits.push(ms); },
   );
@@ -35,7 +35,7 @@ test("keeps Facebook and Threads after Google's timed verification instead of lo
   expect(result.matches.map(m => m.url)).toEqual([links[0].url, facebook, threads]);
   expect(result.matches[1].lensPublishedAt).toBe("2025-12-11");
   expect(result).not.toHaveProperty("warning");
-  expect(waits).toEqual([64_000]);
+  expect(waits).toEqual([40_000]);
   expect(attention.slice(-2)).toEqual(["verification", false]);
   expect(calls).toContain("https://www.google.com/goto?url=verified-facebook&step=2");
   expect(calls.every(url => new URL(url).hostname === "www.google.com")).toBe(true);
@@ -43,16 +43,115 @@ test("keeps Facebook and Threads after Google's timed verification instead of lo
 
 test("bounds verification waits across the whole research and returns an explicit partial warning", async () => {
   const waits: number[] = [];
+  const clock = spyOn(performance, "now").mockReturnValue(0);
   const result = await searchGoogleLens("https://example.com/raven.jpg", run, undefined,
-    async () => new Response('<meta http-equiv="refresh" content="64;url=/goto?url=still-blocked">'),
-    undefined, async ms => { waits.push(ms); },
-  );
+    async () => new Response('<meta http-equiv="refresh" content="40;url=/goto?url=still-blocked">'),
+    undefined, async ms => {
+      waits.push(ms);
+      clock.mockReturnValue(ms);
+    },
+  ).finally(() => clock.mockRestore());
   expect(result.ok).toBe(true);
   if (!result.ok) throw new Error(result.error.message);
   expect(result.matches).toHaveLength(1);
   expect(result.warning).toMatchObject({ code: "lens-links-incomplete" });
   expect(result.warning?.message).toContain("2 Google-Links");
-  expect(waits).toEqual([64_000]);
+  expect(waits).toEqual([40_000]);
+});
+
+test("resolves repeated Google URLs once and retains the better date", async () => {
+  const candidates = [
+    { ...links[1], title: "Tukuhu" },
+    links[1], links[2], links[2],
+  ];
+  const calls: string[] = [];
+  const result = await searchGoogleLens("https://example.com/raven.jpg",
+    (args, stdin, options) => stdin?.includes("const urlPattern")
+      ? Promise.resolve(JSON.stringify(candidates))
+      : run(args, stdin, options),
+    undefined, async input => {
+      calls.push(String(input));
+      return input === links[1].url
+        ? new Response(null, { status: 302, headers: { location: facebook } })
+        : new Response(null, { status: 429 });
+    },
+  );
+  expect(result.ok).toBe(true);
+  if (!result.ok) throw new Error(result.error.message);
+  expect(calls).toEqual([links[1].url, links[2].url]);
+  expect(result.matches[0].lensPublishedAt).toBe("2025-12-11");
+  expect(result.warning?.message).toContain("1 Google-Link konnte");
+});
+
+test("counts request time against the link budget and keeps later direct findings", async () => {
+  const clock = spyOn(performance, "now").mockReturnValue(0);
+  const candidates = [links[1], links[2], links[0]];
+  const waits: number[] = [];
+  const calls: string[] = [];
+  const result = await searchGoogleLens("https://example.com/raven.jpg",
+    (args, stdin, options) => stdin?.includes("const urlPattern")
+      ? Promise.resolve(JSON.stringify(candidates))
+      : run(args, stdin, options),
+    undefined, async input => {
+      calls.push(String(input));
+      if (input === links[1].url) {
+        return new Response('<meta http-equiv="refresh" content="54;url=/goto?url=retry">');
+      }
+      clock.mockReturnValue(60_000);
+      return new Response(null, { status: 429 });
+    }, undefined, async ms => {
+      waits.push(ms);
+      clock.mockReturnValue(ms);
+    },
+  ).finally(() => clock.mockRestore());
+  expect(result.ok).toBe(true);
+  if (!result.ok) throw new Error(result.error.message);
+  expect(waits).toEqual([54_000]);
+  expect(calls).toEqual([links[1].url, "https://www.google.com/goto?url=retry"]);
+  expect(result.matches.map(match => match.url)).toEqual([links[0].url]);
+  expect(result.warning?.message).toContain("Zeitlimit");
+});
+
+test("counts visible Lens result entries before filtering URLs by platform", async () => {
+  const card = (attributes: Record<string, string>, textContent: string, children: object[] = []) => ({
+    textContent,
+    outerHTML: "",
+    closest: () => null,
+    contains: (child: object) => children.includes(child),
+    getAttribute: (name: string) => attributes[name] ?? null,
+  });
+  const nestedLink = card({ href: links[0].url }, "Image link");
+  const hiddenLink = { ...card({ href: facebook }, "Hidden result"), closest: () => ({ hidden: true }) };
+  const elements = [
+    hiddenLink,
+    card({ href: links[1].url, "data-url": links[0].url }, "First result", [nestedLink]),
+    nestedLink,
+    ...Array.from({ length: 48 }, (_, i) => card({ href: `https://example.com/post/${i}` }, "Unsupported result")),
+    card({ href: links[2].url }, "50th result"),
+    card({ href: facebook }, "51st result"),
+  ];
+  const section = { ...card({}, ""), querySelectorAll: () => elements };
+  const document = { querySelectorAll: () => [section] };
+  const calls: string[] = [];
+  const result = await searchGoogleLens("https://example.com/raven.jpg",
+    async (args, stdin, options) => {
+      if (!stdin?.includes("const urlPattern")) return run(args, stdin, options);
+      const extract = new Function("document", "location", "getComputedStyle", "return " + stdin);
+      return JSON.stringify(await extract(document, { href: "https://www.google.com/search?udm=48" }, () => ({
+        display: "block",
+        visibility: "visible",
+      })));
+    },
+    undefined, async input => {
+      calls.push(String(input));
+      return new Response(null, { status: 302, headers: { location: threads } });
+    },
+  );
+  expect(result.ok).toBe(true);
+  if (!result.ok) throw new Error(result.error.message);
+  expect(calls).toEqual([links[2].url]);
+  expect(result.matches.map(match => match.url)).toEqual([links[0].url, threads]);
+  expect(result.warning).toBeUndefined();
 });
 
 test("stops after 30 supported unique findings without resolving later links", async () => {
