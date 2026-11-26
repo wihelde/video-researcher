@@ -93,17 +93,26 @@ const isLensRedirectUrl = (value: string) => {
   }
 };
 
+const linkResolutionBudgetMs = 60_000;
+const maxLensCandidates = 50;
+
 /** Follows Google's timed verification refreshes without requesting finding pages. */
 const resolveLensRedirect = async (
   value: string,
   fetcher: typeof fetch,
+  deadline: number,
   wait: (milliseconds: number) => Promise<void>,
 ): Promise<string | null> => {
   let current = value;
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) return null;
     let response: Response;
     try {
-      response = await fetcher(current, { redirect: "manual", signal: AbortSignal.timeout(8_000) });
+      response = await fetcher(current, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(Math.min(8_000, remaining)),
+      });
     } catch {
       return null;
     }
@@ -129,7 +138,7 @@ const resolveLensRedirect = async (
     const target = new URL(parts[2].replace(/^(["'])(.*)\1$/, "$2").replace(/&amp;|&#38;|&#x26;/gi, "&"), current);
     if (target.protocol !== "https:" || target.origin !== new URL(current).origin ||
         !isLensRedirectUrl(target.toString()) || target.username || target.password ||
-        !Number.isFinite(delay) || delay > 90_000) return null;
+        !Number.isFinite(delay) || delay >= deadline - performance.now()) return null;
     await wait(delay);
     current = target.toString();
   }
@@ -139,8 +148,6 @@ const resolveLensRedirect = async (
 const lensScript = String.raw`(async () => {
   const platforms = ${JSON.stringify(lensPlatforms)};
   const urlPattern = /https?:\/\/[^\s"'<>]+/g;
-  const normalizeText = (value) => value.replace(/\s+/g, " ").trim().toLowerCase();
-  const elementText = (element) => element.textContent || element.getAttribute("aria-label") || "";
   const isVisible = (element) => {
     if (element.closest("[hidden], [aria-hidden='true']")) return false;
     const style = getComputedStyle(element);
@@ -165,27 +172,40 @@ const lensScript = String.raw`(async () => {
       return value;
     }
   };
-  const elements = [...section.querySelectorAll("a, [data-href], [data-url], [data-link]")].filter(isVisible);
-  const values = elements
-    .flatMap((element) => {
-      const title = (element.textContent || element.getAttribute("aria-label") || "").trim();
-      return ["href", "data-href", "data-url", "data-link"]
-        .map((attribute) => element.getAttribute(attribute))
-        .filter(Boolean)
-        .flatMap((value) => value.match(urlPattern) || [value])
-        .map((value) => ({ url: decode(value), title }));
-    });
-  const htmlValues = elements.flatMap((element) => element.outerHTML.match(urlPattern) || []);
-  return [...values, ...htmlValues.map((url) => ({ url: decode(url), title: "" }))]
-    .filter(({ url }) => {
-      try {
-        const host = new URL(url).hostname.toLowerCase();
-        return platforms.some((platform) => host === platform || host.endsWith("." + platform)) ||
-          ((host === "google.com" || host.endsWith(".google.com")) && new URL(url).pathname === "/goto");
-      } catch {
-        return false;
+  const linkKind = (value) => {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" && url.protocol !== "http:") return;
+      const host = url.hostname;
+      if (host === "google.com" || host.endsWith(".google.com")) {
+        return url.pathname === "/goto" ? "redirect" : undefined;
       }
-    });
+      return platforms.some((platform) => host === platform || host.endsWith("." + platform))
+        ? "supported" : "external";
+    } catch {}
+  };
+  const results = [];
+  const resultElements = [];
+  for (const element of section.querySelectorAll("a, [data-href], [data-url], [data-link]")) {
+    if (!isVisible(element) || element.closest("nav, [role='navigation']") ||
+        resultElements.some((result) => result.contains(element))) continue;
+    const urls = ["href", "data-href", "data-url", "data-link"]
+      .map((attribute) => element.getAttribute(attribute))
+      .filter(Boolean)
+      .flatMap((value) => value.match(urlPattern) || [value])
+      .map(decode);
+    // A result may expose its direct URL and its Google redirect on the same element.
+    const url = urls.find((value) => linkKind(value) === "supported")
+      || urls.find(linkKind)
+      || (element.outerHTML.match(urlPattern) || []).map(decode)
+        .find((value) => ["supported", "redirect"].includes(linkKind(value)));
+    if (!url) continue;
+    const title = (element.textContent || element.getAttribute("aria-label") || "").trim();
+    results.push({ url, title });
+    resultElements.push(element);
+    if (results.length === ${maxLensCandidates}) break;
+  }
+  return results;
 })()`;
 
 const verifyExactMatches = String.raw`(() =>
@@ -411,11 +431,11 @@ export const searchGoogleLens = async (
     const links = parseLinks(await run(["eval", "--stdin"], lensScript, browserOptions));
     const observedAt = now();
     const matchesByUrl = new Map<string, LensMatch>();
+    const resolvedRedirects = new Map<string, string | null>();
+    const deadline = performance.now() + linkResolutionBudgetMs;
     let unresolvedLinks = 0;
-    let verificationWaitMs = 0;
+    let linkResolutionTimedOut = false;
     const wait = async (milliseconds: number) => {
-      if (verificationWaitMs + milliseconds > 90_000) throw new Error("Google verification wait limit reached");
-      verificationWaitMs += milliseconds;
       reportAttention("verification");
       try {
         await waitForVerification(milliseconds);
@@ -425,12 +445,23 @@ export const searchGoogleLens = async (
     };
     for (const link of links) {
       try {
-        const resolvedUrl = isLensRedirectUrl(link.url)
-          ? await resolveLensRedirect(link.url, fetcher, wait)
-          : link.url;
-        if (!resolvedUrl) {
-          unresolvedLinks += 1;
-          continue;
+        let resolvedUrl = link.url;
+        if (isLensRedirectUrl(link.url)) {
+          let target = resolvedRedirects.get(link.url);
+          if (target === undefined) {
+            if (performance.now() >= deadline) {
+              linkResolutionTimedOut = true;
+              continue;
+            }
+            target = await resolveLensRedirect(link.url, fetcher, deadline, wait).catch(() => null);
+            resolvedRedirects.set(link.url, target);
+            if (target === null) {
+              unresolvedLinks += 1;
+              linkResolutionTimedOut ||= performance.now() >= deadline;
+            }
+          }
+          if (target === null) continue;
+          resolvedUrl = target;
         }
         const cleanedUrl = resolvedUrl.replace(/&(ved|usg|sa|source)=.*/i, "");
         const url = new URL(cleanedUrl);
@@ -462,13 +493,18 @@ export const searchGoogleLens = async (
       }
     }
     const matches = [...matchesByUrl.values()];
-    if (unresolvedLinks) {
+    if (unresolvedLinks || linkResolutionTimedOut) {
+      const unresolvedMessage = unresolvedLinks === 1
+        ? "1 Google-Link konnte nicht aufgelöst werden."
+        : `${unresolvedLinks} Google-Links konnten nicht aufgelöst werden.`;
       return {
         ok: true,
         matches,
         warning: {
           code: "lens-links-incomplete",
-          message: `Unvollständige Recherche: ${unresolvedLinks} Google-Links konnten nicht aufgelöst werden. Google blockiert möglicherweise weiterhin den Zugriff. Bitte versuche es später erneut.`,
+          message: linkResolutionTimedOut
+            ? `Unvollständige Recherche: Die Prüfung der Google-Links hat das Zeitlimit von ${linkResolutionBudgetMs / 1000} Sekunden erreicht.`
+            : `Unvollständige Recherche: ${unresolvedMessage} Google blockiert möglicherweise weiterhin den Zugriff. Bitte versuche es später erneut.`,
         },
       };
     }

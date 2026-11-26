@@ -27,7 +27,7 @@ Profiles, feeds, search pages, galleries, playlists, and private or login-protec
 4. `agent-browser` opens Lens and switches to "Exact matches."
 5. The Lens selection is expanded to the complete thumbnail. Its four corners must correspond to 0/0, 100/0, 100/100, and 0/100. If this cannot be confirmed, the tool does not accept results that may be based on a cropped selection.
 6. The browser remains pinned to its Lens tab so opening result tabs does not interrupt active research.
-7. Direct result links and Google's `/goto` redirects are resolved. Only URLs from supported platforms are accepted.
+7. Link checking is limited to the first 50 Lens result entries in Google's order. The app uses direct links where available and resolves Google's `/goto` links as needed. Only URLs from supported platforms are accepted.
 8. Profiles, search pages, and platform collection pages are removed. Examples include TikTok `/discover` and Reddit `/controversial` pages.
 9. Duplicate findings are removed while preserving Google's ranking.
 10. The first 30 remaining individual posts or videos in Google's ranking are considered.
@@ -88,7 +88,7 @@ Google may block automated Lens requests. In that case, the tool opens a visible
 
 The Lens browser session is not restored permanently. Video Researcher does not export or archive browser cookies.
 
-Google can also delay individual `/goto` result links with a timed verification page. Video Researcher respects the page's refresh delay and retries only Google URLs, with at most 90 seconds of verification waiting per research. Resolution stops once the first 30 supported, unique posts or videos are collected. Finding pages are not requested for this resolution. The interface reports automatic verification separately from a CAPTCHA. If links remain unresolved, successful findings stay visible with an explicit incomplete-research warning and a retry action; the log records `lens-links-incomplete` without URLs.
+Google can also delay individual `/goto` result links with a timed verification page. Video Researcher follows the refresh only if its delay fits within the time left. The 60-second link-check budget covers Google requests and verification delays, starting after Lens results are read. Resolution stops once 30 supported, unique posts or videos are collected. Finding pages are not requested for this resolution. The interface reports automatic verification separately from a CAPTCHA. If links remain unresolved, successful findings stay visible with an explicit incomplete-research warning and a retry action; the log records `lens-links-incomplete` without URLs.
 
 ## Reddit access
 
